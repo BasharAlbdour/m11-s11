@@ -15,6 +15,8 @@ import json
 import statistics
 from dataclasses import asdict, dataclass
 from typing import Iterable
+import time
+import httpx
 
 
 @dataclass
@@ -36,7 +38,24 @@ def percentile(samples: list[float], q: float) -> float:
     statistics.quantiles(samples, n=100, method='inclusive')[q - 1], or
     numpy.percentile. Document your choice in the report.
     """
-    raise NotImplementedError("TODO: implement percentile()")
+    if not samples:
+        raise ValueError("percentile() called with an empty samples list")
+    if not (0 <= q <= 100):
+        raise ValueError(f"q must be in [0, 100], got {q}")
+
+    sorted_samples = sorted(samples)
+    if len(sorted_samples) == 1:
+        return sorted_samples[0]
+    if q == 0:
+        return sorted_samples[0]
+    if q == 100:
+        return sorted_samples[-1]
+
+    q_int = round(q)
+    return statistics.quantiles(sorted_samples, n=100, method="inclusive")[q_int - 1]
+
+
+DEFAULT_REQUEST_TIMEOUT_S = 5.0
 
 
 async def run_one_request(client, base_url: str) -> tuple[float, bool]:
@@ -47,8 +66,37 @@ async def run_one_request(client, base_url: str) -> tuple[float, bool]:
     - Measure wall-clock latency in milliseconds.
     - Return was_error = True for non-2xx responses or transport exceptions.
     """
-    raise NotImplementedError("TODO: implement run_one_request()")
+    start = time.perf_counter()
+    try:
+        response = await client.post(
+            f"{base_url}/predict",
+            json={},
+            timeout=DEFAULT_REQUEST_TIMEOUT_S,
+        )
+        latency_ms = (time.perf_counter() - start) * 1000
+        was_error = not (200 <= response.status_code < 300)
+        return latency_ms, was_error
+    except httpx.HTTPError:
+        latency_ms = (time.perf_counter() - start) * 1000
+        return latency_ms, True
 
+async def _read_metrics_error_count(client: httpx.AsyncClient, base_url: str) -> float:
+    """Read /metrics and return the current cumulative error request count.
+
+    Parses the Prometheus text exposition looking for:
+        requests_total{status="error"} <value>
+    Returns 0.0 if the line is absent or the endpoint is unreachable.
+    """
+    try:
+        response = await client.get(
+            f"{base_url}/metrics", timeout=DEFAULT_REQUEST_TIMEOUT_S
+        )
+        for line in response.text.splitlines():
+            if line.startswith('requests_total{status="error"}'):
+                return float(line.split()[-1])
+    except httpx.HTTPError:
+        pass
+    return 0.0
 
 async def run_level(
     base_url: str,
@@ -62,7 +110,35 @@ async def run_level(
     - Collect latency samples; count errors.
     - Aggregate via percentile() and return a LoadLevelResult.
     """
-    raise NotImplementedError("TODO: implement run_level()")
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def _bounded_request(client: httpx.AsyncClient) -> tuple[float, bool]:
+        async with semaphore:
+            return await run_one_request(client, base_url)
+
+    async with httpx.AsyncClient() as client:
+        # Snapshot /metrics error count before this level
+        errors_before = await _read_metrics_error_count(client, base_url)
+
+        tasks = [_bounded_request(client) for _ in range(requests_per_level)]
+        outcomes = await asyncio.gather(*tasks)
+
+        # Snapshot /metrics error count after this level
+        errors_after = await _read_metrics_error_count(client, base_url)
+
+    latencies = [latency_ms for latency_ms, _ in outcomes]
+    errors_from_metrics = errors_after - errors_before
+    error_rate = max(0.0, errors_from_metrics) / requests_per_level
+
+    return LoadLevelResult(
+        load_level=concurrency,
+        requests_attempted=requests_per_level,
+        p50_ms=percentile(latencies, 50),
+        p95_ms=percentile(latencies, 95),
+        p99_ms=percentile(latencies, 99),
+        error_rate=error_rate,
+    )
+
 
 
 async def run_load_profile(
@@ -76,7 +152,11 @@ async def run_load_profile(
     - For each level in load_levels, call run_level and append the result.
     - Return the ordered list.
     """
-    raise NotImplementedError("TODO: implement run_load_profile()")
+    results: list[LoadLevelResult] = []
+    for level in load_levels:
+        result = await run_level(base_url, level, requests_per_level)
+        results.append(result)
+    return results
 
 
 def parse_args() -> argparse.Namespace:
